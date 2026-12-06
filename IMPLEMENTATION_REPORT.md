@@ -1,160 +1,225 @@
-# Send Deliverability — Implementation Report
+# Implementation Report — Send IP Pools, Warm-up & Blocklist Monitoring
 
-**Feature folder:** `AGENT/features/send-deliverability/`
-**Branch (approved):** `feat/send-deliverability`
-**Stage:** Stage 2 complete (Wave 1 + Wave 2 + targeted `U1-A` correction `A2 → A1`). No Pre-PR Gate, Stage 3 or Stage 4 action was performed by the agent.
-**Plan:** Rev. 4 (Finalized) + U1-A Correction (2026-12-03).
-
-> ⚠️ **Repository-state incident (must be resolved by the user, see "Problems" P-9):** during Wave 2 an external actor (git identity `MostafaWasfyElbaz`, not the agent) committed the Wave 1 + Wave 2 code/test/prisma work as `95d84ee` on `feat/send-deliverability` (2026-12-03 17:04 +0200) and then checked out `feat/send-templates-suppressions` (19:01). The agent's later Postman update is now an **uncommitted change on `feat/send-templates-suppressions`**. The agent did not commit, switch branches, stash or move any work.
+**Stage:** Stage 2 (implementation) — complete. Stopped before the Pre-PR Gate, Stage 3 and Stage 4.
+**Branch:** `feat/send-ip-pools`, created from a freshly fetched `origin/main` at `bb6197e48d2cbd6c4eafd1cccaa111948b618a8c` (`Merge pull request #75 …/feat/drive-trash-and-user-limit`).
+**Worktree:** `C:/Users/mosta/Desktop/New folder (7)/mailreal-backend-ip-pools`. This is a separate git worktree; why it is used is explained in Architecture.
+**Plan:** `AGENT/features/send-ip-pools/IMPLEMENTATION_PLAN.md`, Rev. 5 approved, plus the Rev. 6 Stage 2 reconciliation note.
+**Commit / push:** none. **Migrations applied:** none. **`prisma generate`:** not run. **DB / Redis writes:** none.
 
 ---
 
 ## 1. Feature Overview
-Automatic protection of Mail Real Send IP/domain reputation (BRD §11.2, FR-DLV-01/02/05/06, UC-06, §14.3, §24):
-- Durable per-tenant daily health aggregates (`send_health_daily`) and an exact distinct-message index (`send_health_message_days`), written atomically with delivery-result ingestion.
-- Daily rolling 30-day health evaluation (00:15 UTC) with recipient-level Option B rates, a `>= 7` distinct-qualifying-message gate, state-transition warnings (email + `account.health_warning` customer webhook) and **automatic pause evaluated immediately for every account (U1-A = A1)**.
-- One shared pause + queued-message cancellation flow for auto-pause and manual staff pause; worker/reconciler fencing for in-flight messages (Q8/C3/C4).
-- Automatic tier upgrades (`trial → starter`, `starter → trusted` under U1-B = B1), manual staff tier/limit changes, trial owner phone/email verification, removal of the hardcoded enterprise limit.
-- Worker-only content checks and a staff review queue.
-- Staff `/admin/v1/send/*` API; additive customer visibility on `GET /api/v1/send/account`.
+
+Send sending IPs are managed by staff. Per-IP daily warm-up caps are enforced when the delivery worker picks an IP. IPs and Send domains are checked hourly against DNSBLs. A listed IP stops being used, and a listed Send domain is blocked from sending. Staff and owners are notified.
+
+BRD: FR-DLV-03, FR-DLV-04, FR-DLV-07, FR-DLV-08, FR-PER-17, FR-ADM-02, FR-ADM-04, §30.
 
 ## 2. Requirements Coverage
-| Requirement | Implementation | Verification |
+
+| Requirement / decision | Implemented in | Status |
 |---|---|---|
-| FR-DLV-02 / Q1 / C1 / C2 | `health.service.ts` (`computeHealthRates`, `decideHealthAction`, `evaluateAll`), `health.repository.ts` (bounded DISTINCT, `[start, end)`), `event.service.ts` (ingestion), retention pruning | `health.service.test.ts`, `health.repository.test.ts`, `event.service.test.ts` (mocked) |
-| U1-A = A1 | Coverage deferral removed from evaluation; warn + pause evaluated immediately once eligible | dedicated A1 tests + mutation check (reintroducing a deferral turned 11 tests red) |
-| U1-B = B1 | `tryAutoUpgradeStarterToTrusted` (data coverage AND monitoring coverage via `send.health_tracking_started_at`, `tenants.created_at`, plan retention) | B1 boundary tests (T0+16d..T0+29d pending, T0+30d upgrade, new accounts, manual promotion) |
-| Q2 `account.health_warning` | webhook schemas/repository/service/worker/reconciler, `send.events.ts` critical listener | webhook service/worker/routes tests |
-| Q3 transitions | `findPreviousHealthWindowAction` + outbox only on entry into `warned` | Q3 tests (none→warned, warned→warned, warned→none→warned, warned→paused→resume→warned) |
-| Q4 / Q5 content check & review | `content-check.service.ts`, `review-queue.{repository,service}.ts`, worker gate | content-check, review-queue, send.jobs tests |
-| Q6 / Q7 tiers | `health.service.ts`, `tier.service.ts` | health/tier service tests |
-| Q8 / C3 / C4 pause | `pauseAccountAndCancelQueued`, `drainAndCancelQueuedMessages`, `email.repository.ts` (`FOR SHARE`, cancel batch), worker Gate 1/2, reconciler Pass 1/2 | health, email repo/service, send.jobs tests |
-| FR-ADM-02 / §5.2 staff API | `admin-send.{routes,schemas,controller}.ts` | `admin-send.routes.test.ts` (RBAC, `.strict()`, bilingual) |
-| §12 / §24 settings never hardcoded | `health.settings.ts` fail-closed readers; `getTierRules` enterprise `null` | settings tests |
+| FR-DLV-03 / D1: tier → shared pool (`send.tier_ip_pools`); dedicated pool used exclusively | `ip-selection.service.ts`, `ip-pool.settings.ts` | Implemented, unit-tested |
+| FR-DLV-04 / D8: dedicated pools for Enterprise only, one per tenant | `ip-pool.service.ts#createPool`, `UNIQUE(tenant_id)` | Implemented, unit- and route-tested |
+| FR-DLV-08 / D2 / D10: 30-step warm-up, daily idempotent step | `warmup.service.ts`, `send-ip-warmup` | Implemented. The schedule is provisional, `TODO(ops)`. |
+| D3 / N2: per-unique-recipient reservation, reuse on retry, unknown outcome never refunded | `ip-capacity.lua.ts`, `send.jobs.ts` step 3c | Implemented (Lua logic tested against a mocked eval) |
+| D9 / N1: wait instead of fail; warm-up-aware delays; durable scan beyond 31 days | `send.jobs.ts#delayAfterRelease`, `queued-age-scan.service.ts`, `reconcileSendDelivery({scope:"aged"})` | Implemented |
+| O-1: never-fit stays queued; single-transaction ledger, outbox and release; alert at most every 24 h; ledger reset on assignment | `ip-pool.repository.ts#recordNeverFitAndRelease`, `#assignIpToClaimedMessage` | Implemented |
+| N3: one durable `queued_24h` alert per message | `send_message_alerts`, `recordQueuedAlerts` (`FOR SHARE` gate) | Implemented |
+| FR-DLV-07 / D4 / D5: hourly DNSBL, dedicated resolvers, provider codes, strict aggregation | `dnsbl.providers.ts`, `blocklist.service.ts` | Implemented |
+| D14 / N5: Send-only domain block, 403 `SEND_DOMAIN_BLOCKLISTED`, `sendBlocklisted` field, hourly wait, cancel at 24 h (O-3/O-4), owner notification | `domains.public.ts`, `email.service.ts`, `send.jobs.ts#handleBlockedDomain`, `blocklist.service.ts#expireBlockedDomains`, `ip-pool.jobs.ts` | Implemented |
+| D11 / N4 / O-2: pause/resume/retire; moves need a paused IP, no in-flight messages and a reason; dedicated moves are `super_admin` only; per-tenant audit | `ip-pool.service.ts#patchIpAddress`, `permissions.ts` | Implemented |
+| D15 / N6: `configuration_version` compare-and-set; MTA readiness gate; reconcile | `send-ip-sync`, `send-ip-sync-reconcile`, `FakeMailServer` | Implemented (fake adapter only) |
+| D16 / D17: staff alerts in `ar`; system audit for flips | `ip-pool.jobs.ts`, `blocklist.service.ts` | Implemented |
+| D7: `dedicated_ip` add-on seeded inactive | `catalog.seed.ts` | Prepared, not executed |
+| FR-PER-17: Send IPs separate | Separate pool kinds; selection only from Send pools | Implemented |
 
 ## 3. Files Created / Modified
-All `src/`, `tests/`, `prisma/` files below are contained in commit `95d84ee` (made by the user's identity; see incident note). `AGENT/` files are gitignored and exist on disk only.
 
-**Created (Wave 1):** `prisma/migrations/20261203120000_send_health_tier_changes_review_queue/migration.sql`; `src/modules/send/tiers/{health.settings,health.repository,health.service,content-check.service,review-queue.repository,review-queue.service,admin-send.schemas,admin-send.controller,admin-send.routes}.ts`.
+Source: `git status` / `git diff --stat` in the worktree. It shows 41 modified tracked files (+3,662 / −25), 20 new untracked files and 2 new migration directories (22 entries, 3,985 lines). The full list is in `AGENT/PR/send-ip-pools.md` §8.
 
-**Modified (Wave 1):** `prisma/README.md`, `prisma/schema/{identity,send}.prisma`, `prisma/seed/platform.seed.ts`, `src/apps/{api,worker}.ts`, `src/core/errors/{error-codes,messages.en,messages.ar}.ts`, `src/core/events/events.ts`, `src/core/queue/schedules.ts`, `src/integrations/dns/{dns-resolver.interface,fixture.resolver,public.resolver}.ts`, `src/modules/billing/payments/payment.repository.ts`, `src/modules/domains/domains/domains.public.ts`, `src/modules/identity/identity.public.ts`, `src/modules/send/emails/email.repository.ts`, `src/modules/send/events/{event.repository,event.service}.ts`, `src/modules/send/{index,send.events,send.jobs}.ts`, `src/modules/send/tiers/{tier.repository,tier.service}.ts`, `src/modules/send/webhooks/{webhook.repository,webhook.schemas,webhook.service}.ts`.
-
-**Modified in Wave 2 (U1-A correction):** `src/modules/send/tiers/health.service.ts` (A2 gate, `pauseDeferred`, deferral log removed), `src/modules/send/tiers/health.settings.ts` (`trackingStartedAt` removed from `HealthEvaluationConfig` only), migration + seed description strings for `send.health_tracking_started_at` (text only; the setting is kept).
-
-**Created (Wave 2 tests):** `src/modules/send/tiers/{health.service,health.repository,content-check.service,review-queue.service,admin-send.routes}.test.ts`, `tests/integration/send/deliverability.integration.test.ts` (prepared, not executed).
-
-**Modified (Wave 2 tests/setup):** `tests/setup/jest-env.ts` (real Decimal), `src/modules/send/tiers/{tier.service,tier.routes}.test.ts`, `src/modules/send/events/event.service.test.ts`, `src/modules/send/webhooks/{webhook.service,webhook.worker,webhook.routes}.test.ts`, `src/modules/send/emails/{email.service,email.repository}.test.ts`, `src/modules/send/{send.jobs,send.events}.test.ts`, `src/integrations/dns/fixture.resolver.test.ts`.
-
-**Wave 2 docs/Postman:** `docs/postman/Mail-Real all team.postman.json` (**uncommitted, currently on `feat/send-templates-suppressions`**), `AGENT/features/send-deliverability/IMPLEMENTATION_PLAN.md` (surgical U1-A edits), this report, `AGENT/PR/send-deliverability.md`, `AGENT/api/testing/{send-tiers-api,send-webhooks-api}.md` (updated), `AGENT/api/testing/admin-send-api.md` (new), `AGENT/project-context/{API_ARCHITECTURE,DATABASE_ARCHITECTURE,BACKGROUND_JOBS_AND_EVENTS,MODULE_DEPENDENCIES,NOTIFICATIONS,KNOWN_LIMITATIONS_AND_RISKS}.md` (appended sections).
-
-**Not touched by the agent:** `.gitignore` (pre-existing user change `AGENT.md → AGENTs.md`), the `{ maxWait, timeout }` change to `commitAcceptedMessages` now uncommitted on `feat/send-templates-suppressions`.
+Docs (main tree, `AGENT/` is gitignored):
+- This report.
+- `HANDOFF.md`.
+- `AGENT/PR/send-ip-pools.md`.
+- `AGENT/api/testing/send-ip-pools-api.md` (new), and section P of `AGENT/api/testing/api-inventory.md`.
+- Appended sections in `AGENT/project-context/`: `BACKGROUND_JOBS_AND_EVENTS`, `MODULE_DEPENDENCIES`, `DATABASE_ARCHITECTURE`, `EXTERNAL_INTEGRATIONS`, `CONFIGURATION_REFERENCE`, `KNOWN_LIMITATIONS_AND_RISKS`, `NOTIFICATIONS`.
+- The plan's Rev. 6 note.
 
 ## 4. Architecture
-- Routes → controllers → `HealthService` / `ReviewQueueService` → `HealthRepository` / `ReviewQueueRepository` (parameterized `Prisma.sql`, no regenerated client needed). Settings via `health.settings.ts` (imports no Send services → no cycle).
-- Ingestion: `event.service.ts` appends health writes inside the existing result transaction; `send/events` never imports `send/tiers`.
-- Warnings: `health.service` writes outbox `send.health_warning` only; `send.events.ts` wires the critical listener to `webhookService.fanOutHealthWarning`.
-- Jobs: `send-health-check` (00:15) and `send-tier-upgrades` (00:45) on `maintenance`, single-runner via `system_locks`.
-- `npm run check:circular`: 0 cycles.
+
+- **Feature slice:** `src/modules/send/ip-pools/` follows the slice convention (routes → schemas → controller → service → repository). Domain services: selection, warm-up, blocklist and queued-age scan. Jobs live in `ip-pool.jobs.ts`, and listeners are registered in the worker only (via `send.events.ts`).
+- **Module boundaries:** cross-module access goes only through `identity.public`, `domains.public` and `platform/index`. `check:circular` reports 0 cycles.
+- **Raw SQL:** all new DB access is parameterized raw SQL (`Prisma.sql`), so the code does not depend on a regenerated Prisma client, which is gated.
+- **Isolation strategy:** the main tree was on `feat/send-deliverability` with 4 uncommitted user files (`.gitignore`, the Postman collection, `email.repository.ts`, `deliverability.integration.test.ts`). To preserve them exactly, I did not switch branches in place. Instead I ran `git fetch origin main` and `git worktree add -b feat/send-ip-pools <sibling dir> origin/main`.
+  - Before and after, I verified the SHA-256 checksums of the 4 files plus the plan, and the unchanged stash list. The 4 files were never staged, reset or stashed.
+  - `node_modules` in the worktree is a directory junction to the main tree's `node_modules`.
 
 ## 5. Database Changes (prepared vs executed)
-Prepared migration `20261203120000_send_health_tier_changes_review_queue` (NOT APPLIED): five new tables with hand-written CHECKs, Q2 XOR CHECKs + symmetric `hw_*` unique indexes, `INSERT IGNORE` of `send.health_tracking_started_at`, idempotent 37-day backfill from available `send_events`. Seed additions prepared (NOT RUN). Staging hardening guardrails present in source: explicit `utf8mb4_0900_ai_ci` on new tables, `UTC_TIMESTAMP(3)` / `UTC_DATE()` in all time predicates and inserts, `{ maxWait: 15_000, timeout: 30_000 }` (`SEND_LOCK_TX_OPTIONS`) on every locking deliverability transaction. **Executed DB operations: none.**
+
+| Change | Prepared | Executed |
+|---|---|---|
+| Migration `20261209120000_send_ip_pools_blocklist`: 4 tables, CHECKs, RESTRICT FKs, seeds 4 shared pools | Yes | **No** |
+| Migration `20261209120100_domains_send_blocklisted_at`: INSTANT add column | Yes | **No** |
+| Prisma schema models and enums; `prisma/README.md` §27 | Yes (`prisma validate` OK) | n/a |
+| `prisma generate` | n/a | **No** (not authorized) |
+| Seeds: 8 settings, 3 template keys (5 channel rows), `dedicated_ip` inactive | Yes (seed unit test passes) | **No** |
 
 ## 6. Endpoints
-New: 8 × `/admin/v1/send/*` (see `AGENT/api/testing/admin-send-api.md`). Modified: `GET /api/v1/send/account` (additive fields; fail-closed on unseeded thresholds), webhook create/update (`account.health_warning`), delivery log (`healthWindowId`), `POST /v1/emails*` (trial owner verification, pause race).
+
+There are 5 staff endpoints under `/admin/v1/send` (see `AGENT/api/testing/send-ip-pools-api.md`). The customer-visible changes are `403 SEND_DOMAIN_BLOCKLISTED` and the `sendBlocklisted` field on Send domain responses.
+
+Postman: folder "40 - Admin Send IP Pools" (6 requests) and 2 variables. The JSON was validated, and the diff is +474 lines with no change to existing content. The patch script asserts that pre-existing content is identical.
 
 ## 7. Code Reuse
-`requireStaff`/`requireStaffCan` and existing staff permissions; `validate`; `getSetting`; `notify`; `auditService.record`; outbox + event bus; existing webhook pipeline (SSRF, IP pinning, HMAC, retries, reconciler); `withSendSystemLock`; `finalizeClaimedMessageWithEvent`/`releaseClaimToQueued`; `FixtureDnsResolver`.
+
+Reused existing code:
+- `requireStaff`, `requireStaffCan`, `validate`, `AppError` and messages.
+- `auditService` (including the system actor), the outbox and `eventBus.subscribeCritical`, `notify()` with `dedupeKey`.
+- `system_locks`, `withTransaction`.
+- `isPublicIp` (network-guard), `validateDnsName`.
+- The existing DNS `resolveA`, the MailServer adapter proxy, `reconcileSendDelivery` (extended with a scope), the pagination conventions, and the BullMQ `QUEUE_NAMES` and schedules.
+
+Nothing parallel was built.
 
 ## 8. Security & Concurrency
-- Tenant id always from `ctx.actor`; every tenant-owned query scoped by `tenant_id`; review rows re-check `tenant_id` against `send_messages`; health-warning dispatches re-check window ownership.
-- Staff routes: `deliverability`/`super_admin` only; all mutations audited in-transaction; no bodies/secrets in responses, logs, audit or job payloads.
-- Locks: `send_accounts FOR UPDATE` first in every mutating deliverability TX; `commitAcceptedMessages` takes `send_accounts FOR SHARE` first; review decisions lock `review_queue` then `send_messages`; health writes appended after `send_usage_daily` (Send lock order `send_accounts → send_idempotency → send_messages → send_usage_daily → send_health_daily → send_health_message_days`). Mail L1–L8 order unaffected.
-- Constraints backing invariants: UNIQUE window, `tier_changes` CHECKs, `review_queue` UNIQUE + CHECKs, XOR CHECKs, `hw_*` uniques, `send_events UNIQUE (message_id, dedupe_key)`.
-- Simultaneous-operation tests (mocked, lock-emulating fakes): auto vs manual pause, concurrent staff tier changes, concurrent trial upgrades, concurrent approve/reject, two workers racing one message, pause racing `POST /v1/emails`.
 
-## 9. Testing Results (exact, executed by the agent on `feat/send-deliverability` before the external commit/checkout)
-| Command | Result |
-|---|---|
-| `npx prisma validate` | exit 0 — "The schemas at prisma\schema are valid" |
-| `npm run check:circular` | exit 0 — 814 files, no circular dependency |
-| `npm run typecheck` | exit 0 |
-| `npm run lint` | exit 0 — 0 errors, 10 warnings (pre-existing `no-console` in untouched `tools/staff-bootstrap.ts`) |
-| `npm run build` | exit 0 |
-| `npm test -- src/modules/send/tiers src/modules/send/webhooks src/modules/send/events src/modules/send/emails src/modules/send/send.jobs.test.ts src/modules/send/send.events.test.ts src/integrations/dns tests/setup/send-integration-helpers.test.ts` | exit 0 — **25 suites / 533 tests passed** |
-| `npm test` (full) | exit 1 — 247/251 suites passed; **13 failed, 15 todo, 3331 passed (3359)**. All 13 failures pre-existing/unrelated (see P-7, P-8). |
-- Baseline before Wave 2: 5 suites / 46 tests broken by Wave 1 (fake drift + new fail-closed settings) — all fixed by fixture updates, no assertion weakened.
-- Mutation check: reintroducing an A2-style downgrade in `decideHealthAction` → 11 health tests failed; reverted.
-- Postman: `JSON.parse` OK; diff +2810/−5 (only intended in-place edits).
-- **Not executed / blocked (require Pre-PR Gate):** `prisma migrate deploy`, `prisma generate`, `npm run db:seed`, `npm run test:integration:real` (incl. `deliverability.integration.test.ts`). Stage 4 HTTP E2E not performed. Mocked tests prove nothing about real MySQL/Redis.
-- **Not re-run after the external commit/checkout:** the working tree is now on another branch; `95d84ee`'s file list matches the verified Wave 1 + Wave 2 tree, but checks have not been re-executed against that commit.
+Security:
+- Staff-only routes, with a two-level permission and a service re-check against locked rows.
+- Platform-global tables; the only tenant link is verified.
+- Job payloads carry IDs only.
+- Audit rows are written in the same transaction, one per affected tenant.
+- Inputs are canonicalized and parameterized.
+
+Concurrency:
+- Lock order `send_accounts` → `ip_pools` → `ip_addresses`. The domain block uses L1 `domains`.
+- The Redis Lua scripts are atomic.
+- The worker assignment and release are fenced by `claim_token`.
+- Compare-and-set versioning for the MTA sync.
+- The ledger uses a `FOR SHARE` parent check, and its delete is ordered inside retention.
+- UNIQUE and CHECK constraints back the application checks.
+
+Concurrency tests (mocked): parallel reservations against the cap, stale compare-and-set, duplicate warm-up runs, lease contention, and retried and stale jobs. Real-DB concurrency is **not verified**.
+
+**Deletion-path verification (requested):**
+- `grep` over `src/`, `prisma/seed/`, `tools/` and `scripts/` on `bb6197e` + this branch.
+- The only `DELETE FROM send_messages` is `PrismaEventRepository.deleteExpiredBatch` (`src/modules/send/events/event.repository.ts`), called only from `event.service.ts` log retention.
+- There is no Prisma `sendMessage.delete*`, no partition drop and no TRUNCATE.
+- Inside that single `db.$transaction`, the order is:
+  1. Select the batch `FOR UPDATE`.
+  2. Delete the webhook rows.
+  3. `DELETE send_events`.
+  4. **`DELETE send_message_alerts`**.
+  5. `DELETE send_messages`.
+
+## 9. Testing Results
+
+All results below come from the worktree, run on 2026-12-06. Jest suites are run with Prisma mocked globally and Redis stubbed. **No result proves real MySQL or Redis behaviour.**
+
+| Check | Command | Result |
+|---|---|---|
+| Prisma schema | `npx prisma validate` (dummy localhost `DATABASE_URL`, no connection) | **PASSED**: "The schemas at prisma\schema are valid", exit 0 |
+| Lint | `npm run lint` | **PASSED**: 0 errors, 10 warnings, all pre-existing; exit 0 |
+| Circular deps | `npm run check:circular` | **PASSED**: "No circular dependency found!", exit 0 |
+| Typecheck | `npx tsc --noEmit` | **133 errors, identical line-for-line to the clean `origin/main` baseline (133)**. They come from the stale generated Prisma client, because `prisma generate` is not authorized. **0 new errors; 0 errors in any file this branch touches.** exit 2, the same as the baseline. |
+| Unit | `npm run test:unit -- --runInBand` | 278 suites: **273 passed, 5 failed**. Tests: **3,925 passed, 14 failed, 10 todo** (3,949 in total). The 14 failures are **identical** to a clean `origin/main` baseline run and are pre-existing and unrelated: `invoice-pdf.service`, `payment.service`, `subscription.service`, `meeting.service`, `api-key.routes`. |
+| Feature suites (inside the unit run) | — | All **PASS**: `ip-selection`, `warmup`, `dnsbl.providers`, `blocklist`, `queued-age-scan`, `ip-pool.jobs`, `ip-pool.service`, `ip-pool.routes`, `ip-pool.repository`, `send.jobs`, `email.service`, `domains.public.send-block`, `fake.mail-server.sending-ip`, `fixture.resolver`, `permissions` |
+| Seed test (outside `src/`) | `npm test -- prisma/seed/send-ip-pools.seed.test.ts` | **PASSED**: 15/15 |
+| Integration (mocked) | `npm run test:integration -- --runInBand` | **PASSED**: 7/7 suites, 48 passed, 1 todo |
+| Postman | `JSON.parse` + `git diff --stat` | **PASSED**: valid JSON, +474 / −0 |
+
+**Not executed / blocked:**
+- `npm run test:integration:real`. **Blocked:** it needs Pre-PR Gate approval plus applied migrations and generated client. Target: an approved local or staging MySQL and local Redis `/15`. Risk: the raw SQL and CHECKs are unverified against real MySQL 8.
+- `prisma migrate deploy` and `prisma generate`. **Blocked:** not authorized.
+- Seeds. **Blocked:** not authorized.
+- Live HTTP E2E. **Not executed:** Stage 4 is not authorized.
+- Real MTA and DNSBL. **Not executed:** there is no real adapter and no licensed resolvers.
 
 ## 10. Pre-PR Verification Gate
-Not requested, not approved, not executed. Proposed scope for a future gate: apply the migration to an authorized non-production MySQL, `prisma generate`, platform seed, `npm run test:integration:real -- deliverability` (plus existing send suites).
+
+**Not started, not authorized.** Required later, with separate approval:
+- `prisma migrate deploy` of the 2 migrations to an approved non-production target.
+- `prisma generate`.
+- A scoped seed.
+- `npm run test:integration:real`.
+
+Before running the real suites, `tests/setup/send-integration-helpers.ts#cleanSendIntegrationState` should also clear `send_message_alerts`, `blocklist_checks`, `ip_addresses` and dedicated `ip_pools` rows. This is not changed in Stage 2. The existing real suites do not invoke the delivery worker, so they are not affected by the IP requirement.
 
 ## 11. Unresolved Issues
-1. **P-9 incident** — branch switched and work committed externally; Postman update stranded on `feat/send-templates-suppressions`. User decision required.
-2. Theoretical review race (stale claim reads `pending`, then staff reject → message left `queued`, never delivered). Documented only.
-3. `EMAIL_NOT_VERIFIED` message text ("...before signing in") reused for the trial send gate.
-4. Pre-existing unrelated failing tests (P-7, P-8).
+
+1. The real MailServer adapter lacks `setSendingIp`, `getSendingIp` and `sourceIp`. These are proven against the fake adapter only (plan §15/§16).
+2. DNSBL resolvers and licensing are an Ops prerequisite. With the seeded `[]`, results are inconclusive.
+3. The warm-up schedule needs Operations sign-off (D2).
+4. `blocklist_checks` has no retention (D12, follow-up).
+5. The real-integration cleanup list needs the new tables before gate runs (see §10).
+6. Pre-existing, unrelated failures on `origin/main` (see §9) are not fixed, because they are out of scope.
 
 ## 12. Final Status
-Implementation and offline verification complete for the approved scope with U1-A = A1 and U1-B = B1 unchanged. DB/Redis verification pending a separately approved Pre-PR Gate. Branch/commit state requires the user's attention before any Stage 3.
+
+Stage 2 is **complete**. All offline checks were run and their results are reported in §9. DB- and Redis-dependent checks are **blocked / not executed** pending the Pre-PR Gate. No commit, push, merge, migration, generation, seed, or DB/Redis write was performed. Waiting for the user's explicit approval for any next stage.
 
 ---
 
-## Questions & Answers
-| # | Question | Answer (as confirmed) | Effect | Status |
+## 13. Questions & Answers
+
+| # | Question | Answer (user) | Effect | Status |
 |---|---|---|---|---|
-| Q1 | Window, cadence, formula, bounce scope, minimum volume | 30-day rolling UTC window, daily 00:15 UTC, Option B recipient rates, hard + soft bounces, min 7 | `computeHealthRates`, `evaluateAll` | Confirmed |
-| C1 | Does the minimum count distinct messages? | Yes — distinct messages with ≥1 qualifying outcome inside `[D-30d, D)` (Rev. 4 exact semantics) | `send_health_message_days`, bounded DISTINCT | Confirmed |
-| C2 | How to survive 3/14-day log retention | Durable `send_health_daily` + backfill from available `send_events`; retention unchanged | new tables, pruning rule | Confirmed |
-| Q2 | Customer webhook for warning? | Yes — `account.health_warning` in this task | webhook extension | Confirmed |
-| Q3 | Warning frequency | Only on transition into Warning | preceding-window check | Confirmed |
-| Q4 | Content checks | All 4, worker-side, first 20 messages regardless of tier | content-check service | Confirmed |
-| Q5 | Status during review / rejection | Keep enum: `queued` while pending, `failed` on reject | review repository | Confirmed |
-| Q6 | Auto upgrades | trial→starter: sendable domain + any succeeded payment; starter→trusted: ≥200 outcomes + criteria | health service | Confirmed |
-| Q7 | Enterprise limit edit | Update limit without `tier_changes`; unchanged → 409 | `changeTierByStaff` | Confirmed |
-| Q8 / C3 | Cancel queued on pause (auto AND manual) | Yes, shared flow, `cancelled`, no refund | drain + gates | Confirmed |
-| C4 | Expired lease on paused account, `unknown` probe | finalize `failed` + alert, never re-enqueue | reconciler Pass 2 | Confirmed |
-| U1-A | Auto-pause during `T0..T0+27d` | Initially **A2** (Rev. 4 Finalized); **changed by the user to A1** before Wave 2: evaluate warn and auto-pause immediately from T0 once ≥7 distinct messages | A2 gate removed in Wave 2 | Confirmed (A1); A2 superseded |
-| U1-B | starter→trusted coverage gate | **B1**: data coverage AND monitoring coverage + Q6 criteria; manual promotion always allowed | unchanged | Confirmed, unchanged |
-| W2-1 | May the global Decimal mock be extended? | Yes (task 0B), prefer the real implementation | `jest-env.ts` uses Prisma runtime Decimal | Decided per instructions |
+| D1–D17 | Rev. 1 proposed decisions (tier map, schedule, counting, cadence, resolvers, add-on, pool creation, waiting, markers, transitions, retention, coordination, domain listing, versioning, alert locale, system audit) | Ruled individually: accepted, with D13 rejected and D14 changed to block sending | Rev. 2 | Confirmed |
+| N1–N6 | Wait-until-capacity, cross-IP over-count, queued-age threshold, transfer permission, domain block semantics, MTA versioning | Confirmed as proposed, with O-1…O-4 left open | Rev. 3 | Confirmed |
+| O-1 | Never-fit message behaviour | Stays queued; critical alert at most every 24 h | Rev. 4 / Rev. 5 sequence | Confirmed |
+| O-2 | Scope of the dedicated transfer permission | Any move into or out of a dedicated pool → `super_admin` | Rev. 4 | Confirmed |
+| O-3 | Meaning of "cancel" after 24 h | Soft delete: terminal `cancelled`, payload deleted, job removed, row kept | Rev. 4 | Confirmed |
+| O-4 | Include future-scheduled messages? | Yes | Rev. 4 | Confirmed |
+| Rev. 5 | Narrow corrections (F1 §10.4/T-Q4, O-1 sequence, reset semantics, retention guarantees) | Requested by the user | Rev. 5 | Confirmed |
+| Stage 2 | Approval | Stage 1 approved. Branch `feat/send-ip-pools` from the latest `origin/main`. Preserve existing changes. Re-verify the deletion path. No migrate, generate, seed, DB/Redis writes, commit or push. Do not modify `deliverability.integration.test.ts`. | This stage | Confirmed |
+| Instruction files | Newer V2 instruction files appeared on disk | Keep using the previously loaded instructions; do not re-read, modify, revert or stage the instruction/config files | Followed; files untouched | Confirmed |
 
-## Problems Encountered & Resolutions
-| # | Problem | Discovery | Root cause | Resolution | Files | Verification |
-|---|---|---|---|---|---|---|
-| P-1 | 46 tests / 5 suites failing after Wave 1 | first Wave 2 run | fakes lacked new repo methods (`incrementHealthDaily`, `findOwnerVerification`, cancel methods); new fail-closed settings unseeded in mocks | extended fakes; seeded settings/stubs in tests; default verified owner for existing trial fixtures | event/tier/send.jobs/tier.routes tests | suites green |
-| P-2 | Jest suites "failed to run" | running `npx jest` directly | ESM needs `--experimental-vm-modules` | use `npm test` | — | — |
-| P-3 | Decimal mock had no arithmetic | reading `jest-env.ts` | string-only mock | delegate to `@prisma/client/runtime/library` Decimal | `tests/setup/jest-env.ts` | billing/invoice suites still green; boundary tests exact |
-| P-4 | `GET /account` returned 500 in route tests | tier.routes failures | thresholds read fail-closed; `$queryRaw` mock returns `[[1]]` | seed thresholds and stub window query in the test | `tier.routes.test.ts` | 13/13 |
-| P-5 | SQL-shape helpers missed nested fragments | own tests | mocked `Prisma.join`/`raw` shapes | flattening helpers in tests | repository tests | green |
-| P-6 | PowerShell alias `R` = `Invoke-History` | doc script | name clash | applied doc edits with Edit tool | `send-webhooks-api.md` | content checked |
-| P-7 | `api-key.routes.test.ts` 2 failures | full run | `/v1/api-keys` never mounted; files identical to `HEAD` | none (out of scope) | — | pre-existing |
-| P-8 | 11 failures in payment/subscription/meeting tests | full run | hardcoded 2026-12-01 fixtures vs current date | none (out of scope); proven by rerunning with the original `HEAD` jest-env (same 11 failures) | — | baseline rerun |
-| P-9 | Branch switched + work committed externally | final `git status` | actions by the user's git identity outside the agent session (`95d84ee` 17:04, checkout 19:01 on 2026-12-03) | **unresolved — agent stopped; no git action taken** | Postman stranded on wrong branch | reflog evidence |
-| P-10 | `src/` deviations from plan | test authoring | none found requiring a code fix beyond the U1-A correction | no Wave 2 bug fixes in `src/` | — | — |
+## 14. Problems Encountered & Resolutions
 
-## Decisions & Changes History
-- Rev. 1–4 (Stage 1, user-approved): see plan revision history. U1-A = A2 and U1-B = B1 confirmed in Rev. 4 Finalized.
-- **2026-12-03 (user):** U1-A changed A2 → A1; U1-B kept B1. Agent removed the A2 evaluation gate, `pauseDeferred` stat/flag and `send_health_auto_pause_deferred` log, and `trackingStartedAt` from `HealthEvaluationConfig`; kept `send.health_tracking_started_at` (migration, seed, settings key, `TrustedUpgradeConfig`), `tenants.created_at` lookup, `resolveRetentionDays`, `computeDataCoverageCompleteAt`, `computeMonitoringCoverageCompleteAt` — all used solely by U1-B. Plan edited surgically (header, revision row, §1.1, §1.3, §3.1, §3.2 coverage table/note/U1-A section, §3.3, §5.1, §11.2, §12.1, §14, §15); historical Rev. 4 row retained.
-- **Agent engineering decisions (non-material):** clean the 5 new tables locally in the integration test (shared helper and its 16-table count test untouched); real Decimal delegation instead of a float approximation; Postman staff requests follow the collection's cookie-auth convention with `:tenantId` / `:id` path variables.
-- Rejected: modifying `send-integration-helpers.ts` (wider blast radius); fixing the pre-existing api-key/date-rot tests (out of scope).
+| Problem | Found by | Root cause | Fix | Files | Verified |
+|---|---|---|---|---|---|
+| `npx jest` ESM syntax error | Test run | Jest needs `--experimental-vm-modules` | Use the `npm test` scripts | — | Suites run |
+| `prisma validate` needs `DATABASE_URL` | Command error | Env validation | Passed a dummy localhost URL inline (no connection is made) | — | "valid" |
+| 133 `tsc` errors | Typecheck | Stale generated client (generate is not authorized), which also affects the baseline | Compared against a clean `origin/main` baseline: 0 new errors | — | Baseline diff |
+| `bullmq` mock lacked `DelayedError` | Unit test | Global mock incomplete | Added `MockDelayedError` | `tests/setup/jest-env.ts` | Worker tests pass |
+| Existing worker tests reached real selection | Unit test | New dependency | Default `ipSelectionService` spies in `send.jobs.test.ts` | `send.jobs.test.ts` | Pass |
+| Lint `prefer-const` | Lint | Code style | Fixed | ip-pools files | Lint 0 errors |
+| Wrong fake helper names in tests | Test failure | API names | `queueSubmitOutcomes` / `setSubmissionStatusOverride` | tests | Pass |
+| Route matrix returned 200 instead of 403 | Route test | Spy persisted across cases | `mockRestore` in `arrange` | `ip-pool.routes.test.ts` | Pass |
+| 500 "Cannot read properties of null (reading '0')" | Route test | `mget` returned null under the mock | `Array.isArray` guard; `todayCount: null` | `ip-pool.service.ts` | Pass |
+| DBL range too broad | Self-review | Undocumented codes | Documented codes only | `platform.seed.ts`, `dnsbl.providers.ts` | Seed test |
+| Weak job-removal test | Self-review | Did not exercise failure | Real `failJobRemoval` harness option | tests | Pass |
+| Junk block in `processIpSyncJob` | Self-review | Leftover code | Replaced with a static `db` import | `ip-pool.jobs.ts` | Tests, lint |
+| Postman whole-file diff | `git diff --stat` | CRLF/LF mixing by the patch script | Restored the file from HEAD (my own change only); rewrote the script with explicit EOL handling | Postman JSON | +474 / −0, JSON valid |
 
-## All Changes & Modifications History
-| Change | Why | Files | Status | Verified |
+## 15. Decisions & Changes History
+
+- Rev. 1 → Rev. 5 plan revisions are as recorded in the plan's Revision History. Every decision was ruled by the user.
+- Rev. 6 is a Stage 2 reconciliation with no decision changed. The points are listed below; none needed approval because none changes approved behaviour.
+  - The existing `resolveA` was reused.
+  - The block check is kept out of `evaluateSendable` to keep Q6.
+  - The aged reconcile is implemented as a scope parameter.
+  - The jest-env mock gained `DelayedError`.
+- **Isolation via git worktree** (instead of an in-place checkout): chosen to satisfy "preserve existing changes exactly". In-place `checkout -b` was rejected because two of the 4 user-modified files are also changed on `origin/main`'s side or by this feature (`email.repository.ts`, Postman).
+- **Rejected:** stashing the user changes (forbidden); modifying `deliverability.integration.test.ts` (forbidden); regenerating the Prisma client (gated).
+
+## 16. All Changes & Modifications History
+
+| Change | Why | Files | Status | Verification |
 |---|---|---|---|---|
-| Wave 1 schema/migration/seed/README | approved plan | `prisma/**` | prepared, not applied | `prisma validate` |
-| Wave 1 production code | approved plan | `src/**` (see §3) | implemented (in `95d84ee`) | typecheck/lint/build/Jest |
-| U1-A A2→A1 code correction | user decision change | `health.service.ts`, `health.settings.ts` | implemented | A1 tests + mutation check |
-| T0 description text | remove stale U1-A wording | migration SQL, `platform.seed.ts` | prepared | review |
-| Plan surgical update | remove A2 contradictions | `IMPLEMENTATION_PLAN.md` | done | grep audit |
-| Decimal mock → real Decimal | approved 0B | `tests/setup/jest-env.ts` | implemented | full suite |
-| Test fixture updates for Wave 1 contracts | broken fakes / fail-closed settings | existing send test files | implemented | green |
-| New unit/route/concurrency tests | §12.1 coverage | 5 new test files + additions | implemented | 533 targeted tests pass |
-| Real-DB integration suite | Gate prep | `tests/integration/send/deliverability.integration.test.ts` | prepared, NOT executed | lint only |
-| Temporary probe test `zz-debug.test.ts` | diagnose api-key 404 | created then deleted | reverted | — |
-| Temporary mutation in `decideHealthAction` | prove tests bite | created then reverted | reverted | — |
-| Temporary restore of `HEAD` jest-env | baseline proof for P-8 | restored to agent version | reverted | diff stat |
-| Postman additive update | §10.1 | `docs/postman/Mail-Real all team.postman.json` | done; **uncommitted on `feat/send-templates-suppressions`** | `JSON.parse` |
-| API / project-context docs | §13 | `AGENT/api/testing/*`, `AGENT/project-context/*` | done | review |
-| External commit `95d84ee` + checkout | **not an agent action** | 56 files | — | reflog |
+| Worktree and branch `feat/send-ip-pools` from `origin/main` `bb6197e` | Isolation | — | Implemented | `git branch`, `rev-parse`; main-tree checksums unchanged |
+| 2 migrations | Schema | `prisma/migrations/2026120912*` | Prepared (not applied) | Review; `prisma validate` |
+| Prisma models, enums and the `sendBlocklistedAt` field | Schema | `prisma/schema/*.prisma`, `prisma/README.md` | Implemented | `prisma validate` |
+| Errors, events, schedules, permission, tenant-scope | Core | `src/core/**` | Implemented | Unit tests |
+| DNS fixture per-resolver override | DNSBL tests | `src/integrations/dns/fixture.resolver.ts` (+ test) | Implemented | Unit test |
+| MailServer versioned sending-IP contract + `sourceIp` | N6 / D15 | `src/integrations/mail-server/*` | Implemented (fake adapter only) | Unit test |
+| identity/domains/platform boundary additions | Cross-module access | `*.public.ts`, `platform/index.ts`, `setting.schemas.ts` | Implemented | Unit tests |
+| ip-pools module (15 source files) | Feature | `src/modules/send/ip-pools/**` | Implemented | Unit and route tests |
+| Worker step 3c, blocked-domain handling, reconcile scope | Delivery | `send.jobs.ts`, `email.repository.ts`, `worker.ts` | Implemented | `send.jobs.test.ts` |
+| Send API block | D14 | `email.service.ts` (+ test) | Implemented | Unit test |
+| Retention ledger delete | §3.4-L | `event.repository.ts` | Implemented | Code review and grep |
+| Staff routes mount | API | `api.ts` | Implemented | Route tests |
+| Seeds | Settings, templates, add-on | `platform.seed.ts`, `catalog.seed.ts` | Prepared (not executed) | Seed unit test |
+| Postman folder | Docs | Postman JSON | Implemented | JSON.parse; diff +474 |
+| First Postman attempt (mixed EOL) | — | Postman JSON | **Reverted** (restored from HEAD in the worktree) | `git diff --stat` |
+| Docs (report, PR, API, inventory, project-context, plan Rev. 6, handoff) | Deliverables | `AGENT/**` (gitignored) | Implemented | Manual cross-check against code |
+| Temporary baseline worktree of `origin/main` (for baseline test and tsc comparison) | Baseline evidence | — | Removed safely (junction unlinked first; the main `node_modules` was verified intact) | `git worktree list` |
